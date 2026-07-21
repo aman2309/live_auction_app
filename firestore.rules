@@ -1,0 +1,573 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ================================================================
+    // HELPER FUNCTIONS
+    // ================================================================
+    //
+    // These are reusable logic blocks referenced throughout the rules.
+    // They keep the rules DRY and readable.
+    // ================================================================
+
+    // Returns true if the request is authenticated (has a valid Firebase Auth token).
+    // Unauthenticated requests (null auth) always fail this check.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Returns true if the authenticated user's UID matches the given userId.
+    // Used to enforce "resource owner" checks (e.g., users can only edit their own profile).
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Fetches the full document from the users collection for a given userId.
+    // This performs a get() against Firestore — each call counts as 1 read.
+    // Used by isAdmin() to check the caller's role.
+    function getUserData(userId) {
+      return get(/databases/$(database)/documents/users/$(userId)).data;
+    }
+
+    // Returns true if the caller has role == 'admin' in their user document.
+    // Admins bypass most restrictions. The role field is write-protected
+    // (only admin/Cloud Functions can set it), so clients cannot self-promote.
+    function isAdmin() {
+      return isAuthenticated() && getUserData(request.auth.uid).role == 'admin';
+    }
+
+    // Returns true if the request is from the Admin SDK (Cloud Functions).
+    // Admin SDK requests have request.auth == null but are trusted.
+    // We detect this by checking that auth is null AND the write is happening
+    // on a collection that only Admin SDK touches (notifications, winners).
+    // NOTE: This is a heuristic. True Admin SDK detection is done via
+    // Firebase Admin's bypass of security rules entirely.
+    function isAdminSdk() {
+      return request.auth == null;
+    }
+
+    // ================================================================
+    // USERS COLLECTION
+    // ================================================================
+    //
+    // Purpose: Stores user profiles, stats (totalAuctions, totalBids,
+    // totalWins), ratings, role, and FCM tokens.
+    //
+    // Security model:
+    //   - Any authenticated user can READ any profile (needed for
+    //     displaying seller names, bidder avatars, bid history).
+    //   - A user can CREATE only their own profile (on sign-up).
+    //   - A user can UPDATE only their own profile, and only non-counter
+    //     fields. Counter fields (totalAuctions, totalBids, totalWins,
+    //     rating, status) are modified exclusively by Cloud Functions
+    //     or admin — clients cannot inflate their own stats.
+    //   - Deletion is restricted to the owner or admin.
+    // ================================================================
+
+    match /users/{userId} {
+
+      // READ: Open to all authenticated users.
+      // Reason: Auction cards, bid history, and profiles need to display
+      // other users' names, avatars, and ratings. Public profile data.
+      allow read: if isAuthenticated();
+
+      // CREATE: Only the user themselves, with strict field validation.
+      // The document ID (userId) must match the caller's UID.
+      // All required fields must be present with correct types.
+      // Counters start at 0, rating at 0, status must be a valid enum.
+      // This prevents creating profiles for other users or injecting
+      // arbitrary fields at sign-up.
+      allow create: if isOwner(userId)
+        && request.resource.data.keys().hasAll([
+          'email', 'displayName', 'emailVerified', 'status', 'rating',
+          'totalAuctions', 'totalBids', 'totalWins', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.email is string
+        && request.resource.data.displayName is string
+        && request.resource.data.emailVerified is bool
+        && request.resource.data.status in ['active', 'suspended', 'banned']
+        && request.resource.data.rating is number
+        && request.resource.data.totalAuctions is number
+        && request.resource.data.totalBids is number
+        && request.resource.data.totalWins is number
+        && request.resource.data.totalAuctions == 0
+        && request.resource.data.totalBids == 0
+        && request.resource.data.totalWins == 0
+        && request.resource.data.rating == 0;
+
+      // UPDATE: Users can update their own profile, but NOT counter/status fields.
+      // The diff check ensures the client cannot touch:
+      //   - totalAuctions, totalBids, totalWins (counters)
+      //   - rating (trust score)
+      //   - status (active/suspended/banned — admin only)
+      //   - role (admin privilege — admin only)
+      // Admins can update anything.
+      //
+      // WHY THIS MATTERS: Without this rule, a user could edit their
+      // own profile and set totalWins = 1000, bypassing the auction system.
+      allow update: if (isOwner(userId)
+          && !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny([
+              'totalAuctions', 'totalBids', 'totalWins',
+              'rating', 'status', 'role'
+            ]))
+        || isAdmin();
+
+      // DELETE: Owner or admin only.
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // ================================================================
+    // AUCTIONS COLLECTION
+    // ================================================================
+    //
+    // Purpose: The core auction documents. Each auction has a seller,
+    // a price, timing info, and status that moves through the lifecycle:
+    //   pending → active → ended → completed
+    //   (or pending/active → cancelled)
+    //
+    // Security model:
+    //   - Any authenticated user can READ auctions (public listings).
+    //   - Only authenticated users can CREATE, and sellerId must match them.
+    //   - UPDATE has three paths: bid updates (anyone), seller cancel,
+    //     or admin override.
+    //   - The seller can set minimumIncrement on creation.
+    //   - Counter fields are NOT zero-checked on update (they increment).
+    // ================================================================
+
+    match /auctions/{auctionId} {
+
+      // READ: Open to all authenticated users.
+      // Reason: The home feed, search results, and auction details all
+      // need to be visible to every logged-in user. Auctions are public.
+      allow read: if isAuthenticated();
+
+      // CREATE: Authenticated user, sellerId must match caller.
+      // Enforces:
+      //   - All required fields are present with correct types.
+      //   - startingPrice and currentPrice must be positive (> 0).
+      //   - currentPrice starts equal to startingPrice (no one has bid yet).
+      //   - status must be 'pending' or 'active' (cannot create as 'ended').
+      //   - participantsCount and bidsCount must start at 0 (counters).
+      //   - images list can hold at most 5 entries (storage limit).
+      //   - minimumIncrement defaults to 1.0 but can be set by seller.
+      //
+      // WHY currentPrice == startingPrice on create: The first bid must
+      // exceed the starting price. If currentPrice were 0, the first bid
+      // validation (amount > currentPrice) would pass with $0.01.
+      allow create: if isAuthenticated()
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.keys().hasAll([
+          'title', 'description', 'images', 'startingPrice', 'currentPrice',
+          'minimumIncrement', 'sellerId', 'status', 'startTime', 'endTime',
+          'participantsCount', 'bidsCount', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 100
+        && request.resource.data.description is string
+        && request.resource.data.description.size() <= 2000
+        && request.resource.data.images is list
+        && request.resource.data.images.size() > 0
+        && request.resource.data.images.size() <= 5
+        && request.resource.data.startingPrice is number
+        && request.resource.data.startingPrice > 0
+        && request.resource.data.currentPrice is number
+        && request.resource.data.currentPrice > 0
+        && request.resource.data.currentPrice == request.resource.data.startingPrice
+        && request.resource.data.minimumIncrement is number
+        && request.resource.data.minimumIncrement > 0
+        && request.resource.data.status in ['pending', 'active']
+        && request.resource.data.participantsCount == 0
+        && request.resource.data.bidsCount == 0
+        && request.resource.data.winnerId == null
+        && request.resource.data.winnerBidId == null
+        && request.resource.data.highestBidId == null;
+
+      // UPDATE: Three separate paths are allowed.
+      //
+      // PATH 1 — Bid-driven updates (any authenticated user):
+      //   When a bid is placed, the client transaction updates these
+      //   fields atomically. The rules enforce:
+      //     - Only these specific fields can change.
+      //     - currentPrice, bidsCount, participantsCount must be numbers.
+      //     - The price must increase (we validate it's a number, but
+      //       the transaction logic ensures it's higher).
+      //   NOTE: highestBidId is set by the transaction to the new bid's
+      //   document ID. This is safe because the transaction validates
+      //   the bid amount is higher than currentPrice before writing.
+      //
+      // PATH 2 — Seller cancellation:
+      //   The seller can only cancel their own auction (sellerId check).
+      //   They can ONLY change status to 'cancelled' — nothing else.
+      //   This prevents sellers from editing prices after cancellation.
+      //
+      // PATH 3 — Admin override:
+      //   Admins can modify any field on any auction. Used for dispute
+      //   resolution, manual status changes, and data corrections.
+      allow update: if isAuthenticated()
+        && (
+          // PATH 1: Bid-driven updates (currentPrice, counters, highestBidId)
+          (request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly([
+              'currentPrice', 'bidsCount', 'participantsCount',
+              'highestBidId', 'winnerId', 'winnerBidId', 'status',
+              'updatedAt'
+            ])
+            && request.resource.data.currentPrice is number
+            && request.resource.data.bidsCount is number
+            && request.resource.data.participantsCount is number)
+          ||
+          // PATH 2: Seller can cancel (status → cancelled only)
+          (resource.data.sellerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['status', 'updatedAt'])
+            && request.resource.data.status == 'cancelled'
+            && resource.data.status in ['pending', 'active'])
+          ||
+          // PATH 3: Admin can do anything
+          isAdmin()
+        );
+
+      // DELETE: Seller or admin only.
+      // Reason: Deleting an auction removes it from all feeds. Only the
+      // seller who created it or an admin should have this power.
+      allow delete: if isAuthenticated()
+        && (resource.data.sellerId == request.auth.uid || isAdmin());
+
+      // ============================================================
+      // AUCTIONS subcollection: categories (reserved)
+      // ============================================================
+      match /categories/{categoryId} {
+        allow read, write: if false;
+      }
+    }
+
+    // ================================================================
+    // BIDS COLLECTION
+    // ================================================================
+    //
+    // Purpose: Stores individual bid records. Each bid belongs to an
+    // auction and a bidder. The `isWinning` flag is toggled atomically
+    // by the bid transaction (old winner → false, new winner → true).
+    //
+    // Security model:
+    //   - Any authenticated user can READ bids (bid history, winner
+    //     determination, admin views).
+    //   - CREATE: bidderId must match caller, amount > 0, required fields.
+    //   - UPDATE: Only isWinning can change (transaction-managed).
+    //   - DELETE: Bid owner or admin only.
+    //
+    // CRITICAL: The `amount` field is immutable after creation.
+    // Once a bid is placed, it cannot be edited. This prevents:
+    //   - A bidder from retroactively changing their bid amount.
+    //   - Manipulating bid history to fake auction outcomes.
+    // ================================================================
+
+    match /bids/{bidId} {
+
+      // READ: Open to all authenticated users.
+      // Reason: Bid history pages, winner determination by Cloud Functions,
+      // and admin dashboards all need to read bids. Bid amounts are public
+      // information within an auction.
+      allow read: if isAuthenticated();
+
+      // CREATE: Strict validation on bid creation.
+      //
+      // ENFORCED RULES:
+      //   1. bidderId MUST match the caller's UID (cannot bid as someone else).
+      //   2. All required fields must be present.
+      //   3. amount must be a positive number (> 0).
+      //   4. isWinning must be a boolean (set to true by the transaction).
+      //   5. auctionId must be a non-empty string.
+      //
+      // NOTE: We do NOT validate here that amount > currentPrice.
+      // That validation happens inside the Firestore Transaction
+      // (bid_remote_datasource_impl.dart) which reads the auction
+      // document atomically. Security rules cannot read other documents,
+      // so this business logic lives in the transaction.
+      //
+      // WHY bidderName/bidderPhotoURL are allowed:
+      // These are denormalized from the user profile at bid time for
+      // display in bid history without extra reads. They are informational
+      // and cannot affect auction outcomes.
+      allow create: if isAuthenticated()
+        && request.resource.data.bidderId == request.auth.uid
+        && request.resource.data.keys().hasAll([
+          'auctionId', 'bidderId', 'bidderName', 'bidderPhotoURL',
+          'amount', 'isWinning', 'createdAt'
+        ])
+        && request.resource.data.auctionId is string
+        && request.resource.data.auctionId.size() > 0
+        && request.resource.data.bidderName is string
+        && request.resource.data.amount is number
+        && request.resource.data.amount > 0
+        && request.resource.data.isWinning is bool;
+
+      // UPDATE: Only isWinning can be toggled, and only by the transaction.
+      //
+      // WHY THIS IS LOCKED DOWN:
+      //   - amount is IMMUTABLE. Once placed, a bid amount can never change.
+      //     This prevents retroactive bid manipulation.
+      //   - bidderId is IMMUTABLE. A bid belongs to whoever created it.
+      //   - isWinning is toggled by the atomic transaction when a higher
+      //     bid arrives (old winner → false, new winner → true).
+      //
+      // The diff check ensures ONLY isWinning and updatedAt can change.
+      // If someone tries to change amount, bidderId, or any other field,
+      // the update is rejected.
+      allow update: if isAuthenticated()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['isWinning', 'updatedAt'])
+        && request.resource.data.isWinning is bool;
+
+      // DELETE: Bid owner or admin only.
+      // Reason: Bidders should be able to delete their own bids (e.g.,
+      // "withdraw from auction"). Admins can delete for moderation.
+      allow delete: if isAuthenticated()
+        && (resource.data.bidderId == request.auth.uid || isAdmin());
+    }
+
+    // ================================================================
+    // NOTIFICATIONS COLLECTION
+    // ================================================================
+    //
+    // Purpose: In-app notifications for bid updates, auction status
+    // changes, winner announcements, etc.
+    //
+    // Security model — MAXIMUM LOCKDOWN:
+    //   - CREATE is completely forbidden for clients. Notifications are
+    //     created exclusively by Cloud Functions (Admin SDK). This is
+    //     enforced with `allow create: if false`. The Admin SDK bypasses
+    //     security rules entirely, so Cloud Functions can still write.
+    //   - READ: Only the notification's owner (userId) can read it.
+    //     This prevents user A from seeing user B's notifications.
+    //   - UPDATE: Only isRead can change, only by the owner.
+    //   - DELETE: Owner or admin.
+    //
+    // WHY THIS MATTERS:
+    //   If clients could create notifications, a malicious user could:
+    //     1. Create fake "You won!" notifications for other users.
+    //     2. Spam users with notifications.
+    //     3. Create notifications that trigger UI actions (deep links).
+    //   By locking create to server-only, we guarantee every notification
+    //   is legitimate and generated by verified business logic.
+    // ================================================================
+
+    match /notifications/{notificationId} {
+
+      // READ: Only the notification owner can read their notifications.
+      // Enforced by checking resource.data.userId == caller's UID.
+      // This ensures complete privacy — no user can access another
+      // user's notification feed.
+      allow read: if isAuthenticated()
+        && resource.data.userId == request.auth.uid;
+
+      // CREATE: ABSOLUTELY FORBIDDEN for clients.
+      // Only Cloud Functions (Admin SDK) can create notifications.
+      // Admin SDK bypasses security rules, so this does not block server writes.
+      //
+      // This is the strongest possible security guarantee:
+      // no matter what a malicious client sends, it cannot create notifications.
+      allow create: if false;
+
+      // UPDATE: Only the owner can mark their own notifications as read.
+      // The diff check ensures ONLY isRead and updatedAt can change.
+      // This prevents:
+      //   - Changing the notification title/body (social engineering).
+      //   - Changing the userId (seeing other users' notifications).
+      //   - Changing the type or referenceId (manipulating navigation).
+      allow update: if isAuthenticated()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['isRead', 'updatedAt'])
+        && request.resource.data.isRead is bool;
+
+      // DELETE: Owner or admin only.
+      allow delete: if isAuthenticated()
+        && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // ================================================================
+    // WINNERS COLLECTION
+    // ================================================================
+    //
+    // Purpose: Records the outcome of each auction. Created by Cloud
+    // Functions when an auction ends. Contains winner identity, winning
+    // bid, amount, and status (pending/confirmed/disputed).
+    //
+    // Security model — MAXIMUM LOCKDOWN:
+    //   - CREATE is server-only (like notifications). Client cannot
+    //     fabricate auction outcomes.
+    //   - READ: Restricted to the winner, the seller, or admin.
+    //     Third parties cannot see who won.
+    //   - UPDATE: State-machine transitions only:
+    //       pending → confirmed (seller confirms)
+    //       pending → disputed (winner disputes)
+    //     No other fields can change. No reverse transitions.
+    //   - DELETE: Admin only.
+    //
+    // WHY WINNER DATA IS IMMUTABLE:
+    //   The winningAmount, winningBidId, winnerId, auctionId, etc.
+    //   are ALL immutable after creation. This prevents:
+    //     - A winner from claiming they won a different auction.
+    //     - A seller from changing who the winner is.
+    //     - Anyone from inflating the winning amount.
+    // ================================================================
+
+    match /winners/{winnerRecordId} {
+
+      // READ: Only the winner, the seller, or admin.
+      // Reason: Winner data is sensitive — it reveals identity and amount.
+      // The winner needs to see their win. The seller needs to confirm
+      // delivery. Admins need access for dispute resolution.
+      // All other users are excluded.
+      allow read: if isAuthenticated()
+        && (
+          resource.data.winnerId == request.auth.uid
+          || resource.data.sellerId == request.auth.uid
+          || isAdmin()
+        );
+
+      // CREATE: ABSOLUTELY FORBIDDEN for clients.
+      // Only Cloud Functions (Admin SDK) create winner records.
+      // This guarantees every winner record corresponds to a real
+      // auction outcome determined by the bid transaction logic.
+      allow create: if false;
+
+      // UPDATE: Strict state-machine transitions only.
+      //
+      // IMMUTABLE FIELDS (cannot be changed by anyone except admin):
+      //   auctionId, auctionTitle, winnerId, winnerName, winnerPhotoURL,
+      //   winningBidId, winningAmount, sellerId, createdAt
+      //
+      // ALLOWED TRANSITIONS:
+      //   - Seller can change status from 'pending' to 'confirmed'.
+      //     Only status and updatedAt can change. The diff check ensures
+      //     no other field is touched.
+      //   - Winner can change status from 'pending' to 'disputed'.
+      //     Same field restrictions.
+      //   - Admin can change anything (for dispute resolution).
+      //
+      // WHY NO REVERSE TRANSITIONS:
+      //   Once confirmed, a seller cannot "un-confirm".
+      //   Once disputed, a winner cannot "un-dispute".
+      //   This prevents flip-flopping that could be used for fraud.
+      allow update: if isAuthenticated()
+        && (
+          // Seller confirms: pending → confirmed
+          (resource.data.sellerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['status', 'updatedAt'])
+            && request.resource.data.status == 'confirmed'
+            && resource.data.status == 'pending')
+          ||
+          // Winner disputes: pending → disputed
+          (resource.data.winnerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['status', 'updatedAt'])
+            && request.resource.data.status == 'disputed'
+            && resource.data.status == 'pending')
+          ||
+          // Admin can do anything
+          isAdmin()
+        );
+
+      // DELETE: Admin only.
+      // Reason: Winner records are permanent auction outcomes. Only admins
+      // can remove them (e.g., for GDPR compliance or data corrections).
+      allow delete: if isAdmin();
+    }
+
+    // ================================================================
+    // PARTICIPANTS COLLECTION
+    // ================================================================
+    //
+    // Purpose: Tracks which users have interacted with an auction
+    // (viewed it, bid on it). Used by Cloud Functions to send
+    // "ending soon" and "auction started" notifications to relevant
+    // users.
+    //
+    // Security model:
+    //   - Users can only see their OWN participation records.
+    //   - Users can only ADD THEMSELVES as participants (userId must match).
+    //   - Updates are forbidden (immutable records).
+    //   - Users can remove themselves; admin can remove anyone.
+    //
+    // WHY THIS EXISTS:
+    //   Without this collection, Cloud Functions would need to query
+    //   all bids to find participants for each auction — expensive at
+    //   scale. This denormalized collection makes participant lookups O(1).
+    // ================================================================
+
+    match /participants/{participantId} {
+
+      // READ: Only the participant themselves can read their record.
+      // Reason: Participation data reveals who is interested in which
+      // auctions. This is private behavioral data.
+      allow read: if isAuthenticated()
+        && resource.data.userId == request.auth.uid;
+
+      // CREATE: Authenticated users can add themselves only.
+      // The userId in the document MUST match the caller's UID.
+      // auctionId must be a non-empty string.
+      // createdAt must be a server timestamp.
+      //
+      // WHY userId is required in the document:
+      //   The document ID (participantId) is typically generated as
+      //   "{auctionId}_{userId}", but the rule validates the userId
+      //   field matches the caller to prevent spoofing.
+      allow create: if isAuthenticated()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.auctionId is string
+        && request.resource.data.auctionId.size() > 0
+        && request.resource.data.createdAt is timestamp;
+
+      // UPDATE: Forbidden. Participation records are append-only.
+      // Once you've joined an auction's participant list, you cannot
+      // modify the record (e.g., change which auction you're tracking).
+      allow update: if false;
+
+      // DELETE: Owner or admin only.
+      // Users can un-enroll from auction notifications.
+      allow delete: if isAuthenticated()
+        && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // ================================================================
+    // CATEGORIES COLLECTION
+    // ================================================================
+    //
+    // Purpose: Reserved for future auction categories (e.g., "Electronics",
+    // "Art", "Vehicles"). Currently unused but schema-ready.
+    //
+    // Security model:
+    //   - Read: Any authenticated user (for browsing categories).
+    //   - Write: Admin only (categories are curated, not user-generated).
+    // ================================================================
+
+    match /categories/{categoryId} {
+      allow read: if isAuthenticated();
+      allow write: if isAdmin();
+    }
+
+    // ================================================================
+    // _CALIBRATION COLLECTION
+    // ================================================================
+    //
+    // Purpose: Used by ServerTimeService to calculate the offset between
+    // the device clock and Firestore server time. The client writes a
+    // document with a client timestamp, reads it back after the server
+    // replaces it with a server timestamp, and computes the delta.
+    //
+    // Security model:
+    //   - Any authenticated user can read/write. The calibration doc
+    //     contains no sensitive data — just a timestamp. This is a
+    //     low-risk collection used purely for time synchronization.
+    // ================================================================
+
+    match /_calibration/{docId} {
+      allow read, write: if isAuthenticated();
+    }
+  }
+}

@@ -1,0 +1,60 @@
+abstract class FirestoreConstants {
+  static const usersCollection = 'users';
+  static const auctionsCollection = 'auctions';
+  static const bidsCollection = 'bids';
+  static const notificationsCollection = 'notifications';
+  static const winnersCollection = 'winners';
+  static const categoriesCollection = 'categories';
+
+  static const startTimeField = 'startTime';
+  static const endTimeField = 'endTime';
+  static const createdAtField = 'createdAt';
+  static const updatedAtField = 'updatedAt';
+  static const userIdField = 'userId';
+  static const auctionIdField = 'auctionId';
+  static const statusField = 'status';
+  static const bidderIdField = 'bidderId';
+  static const sellerIdField = 'sellerId';
+  static const amountField = 'amount';
+  static const titleField = 'title';
+  static const bodyField = 'body';
+  static const categoryField = 'category';
+  static const currentPriceField = 'currentPrice';
+  static const startingPriceField = 'startingPrice';
+  static const minimumIncrementField = 'minimumIncrement';
+  static const isWinningField = 'isWinning';
+  static const highestBidIdField = 'highestBidId';
+  static const bidsCountField = 'bidsCount';
+  static const isReadField = 'isRead';
+  static const typeField = 'type';
+  static const referenceIdField = 'referenceId';
+  static const winnerIdField = 'winnerId';
+  static const emailField = 'email';
+  static const displayNameField = 'displayName';
+  static const fcmTokenField = 'fcmToken';
+  static const totalWinsField = 'totalWins';
+  static const totalAuctionsField = 'totalAuctions';
+  static const totalBidsField = 'totalBids';
+  static const photoURLField = 'photoURL';
+  static const emailVerifiedField = 'emailVerified';
+  static const winningBidIdField = 'winningBidId';
+  static const winningAmountField = 'winningAmount';
+  static const auctionTitleField = 'auctionTitle';
+
+  static const statusPending = 'pending';
+  static const statusActive = 'active';
+  static const statusEnded = 'ended';
+  static const statusCompleted = 'completed';
+  static const statusCancelled = 'cancelled';
+  static const statusConfirmed = 'confirmed';
+  static const statusDisputed = 'disputed';
+
+  static const typeBidPlaced = 'bid_placed';
+  static const typeOutbid = 'outbid';
+  static const typeAuctionWon = 'auction_won';
+  static const typeAuctionEnded = 'auction_ended';
+  static const typeAuctionStarted = 'auction_started';
+  static const typeAuctionEndingSoon = 'auction_ending_soon';
+  static const typeAuctionConfirmed = 'auction_confirmed';
+  static const typeWinnerDisputed = 'winner_disputed';
+}

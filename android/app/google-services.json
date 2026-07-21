@@ -1,0 +1,38 @@
+{
+  "project_info": {
+    "project_number": "938773174092",
+    "firebase_url": "https://e-ranger-909bd.firebaseio.com",
+    "project_id": "e-ranger-909bd",
+    "storage_bucket": "e-ranger-909bd.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:938773174092:android:c2f4d1bce01fdc5eeba1e9",
+        "android_client_info": {
+          "package_name": "com.live.auction.liveauction"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDw9T0BrX6Cp88Of1BAvrkPM1uhsJ76_30"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "938773174092-gmips4dbdjuq7krl37inqhd450dc195g.apps.googleusercontent.com",
+              "client_type": 2,
+              "ios_info": {
+                "bundle_id": "com.live.auction.liveauction"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
